@@ -1,973 +1,432 @@
--- TAM AIM ASSİST SİSTEMİ - YATAY TAHMİN SİSTEMİ
--- LocalScript -> StarterPlayerScripts
-
-local Players = game:GetService("Players")
-local Lighting = game:GetService("Lighting")
-local RunService = game:GetService("RunService")
+-- Rayfield olmadan kendi anahtar sistemimizi oluşturalım
 local UserInputService = game:GetService("UserInputService")
-local Workspace = game:GetService("Workspace")
-local StarterGui = game:GetService("StarterGui")
-local HttpService = game:GetService("HttpService")
-
-local player = Players.LocalPlayer
-local camera = Workspace.CurrentCamera
-
-------------------------------------------------------------
--- AYARLAR
-------------------------------------------------------------
-local aimEnabled = false
-local guiVisible = true
-local showCircle = true
-
--- ÇEMBER AYARLARI
-local circleRadius = 150
-
--- AIM AYARLARI
-local aimStrength = 0.15
-local customFOV = 50
-local overlookOffset = 2.0
-local minFOV, maxFOVLimit = 30, 120  -- FOV maksimum 120 yapıldı
-local minOverlook, maxOverlook = -10, 25
-
--- TAHMİN AYARLARI
-local predictionTime = 0.35 -- Tahmin süresi (saniye)
-local maxPredictionTime = 1.0 -- Maksimum tahmin süresi
-local minPredictionTime = 0.1 -- Minimum tahmin süresi
-local maxDistance = 800
-
--- OYUNCU SEÇİM
-local focusPlayer = nil
-local focusName = nil
-
--- WHITELIST
-local whitelist = {}
-
--- UI
-local guiFrame = nil
-local circleFrame = nil
-local statusLabel = nil
-local predictionPoint = nil
-
-------------------------------------------------------------
--- ÇEMBER
-------------------------------------------------------------
-local function createAimCircle()
-    local playerGui = player:WaitForChild("PlayerGui")
-    
-    local existingCircle = playerGui:FindFirstChild("AimCircleUI")
-    if existingCircle then existingCircle:Destroy() end
-    
-    local screenGui = Instance.new("ScreenGui")
-    screenGui.Name = "AimCircleUI"
-    screenGui.ResetOnSpawn = false
-    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    screenGui.Parent = playerGui
-    
-    circleFrame = Instance.new("Frame")
-    circleFrame.Name = "AimCircle"
-    circleFrame.Size = UDim2.new(0, circleRadius * 2, 0, circleRadius * 2)
-    circleFrame.AnchorPoint = Vector2.new(0.5, 0.5)
-    circleFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
-    circleFrame.BackgroundTransparency = 1
-    circleFrame.BorderSizePixel = 0
-    circleFrame.Visible = showCircle
-    circleFrame.Parent = screenGui
-    
-    local circle = Instance.new("Frame")
-    circle.Name = "Circle"
-    circle.Size = UDim2.new(1, 0, 1, 0)
-    circle.BackgroundTransparency = 1
-    circle.Parent = circleFrame
-    
-    local UICorner = Instance.new("UICorner")
-    UICorner.CornerRadius = UDim.new(1, 0)
-    UICorner.Parent = circle
-    
-    local UIStroke = Instance.new("UIStroke")
-    UIStroke.Color = Color3.fromRGB(48, 255, 119)
-    UIStroke.Thickness = 2
-    UIStroke.Transparency = 0.6
-    UIStroke.Parent = circle
-    
-    -- Tahmin noktası için iç çember
-    predictionPoint = Instance.new("Frame")
-    predictionPoint.Name = "PredictionCircle"
-    predictionPoint.Size = UDim2.new(0, 12, 0, 12)
-    predictionPoint.AnchorPoint = Vector2.new(0.5, 0.5)
-    predictionPoint.Position = UDim2.new(0.5, 0, 0.5, 0)
-    predictionPoint.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
-    predictionPoint.BackgroundTransparency = 0.3
-    predictionPoint.BorderSizePixel = 0
-    predictionPoint.Visible = false
-    predictionPoint.Parent = circle
-    
-    local predictionCorner = Instance.new("UICorner")
-    predictionCorner.CornerRadius = UDim.new(1, 0)
-    predictionCorner.Parent = predictionPoint
-    
-    return circleFrame
-end
-
-local function updateCircleSize()
-    if circleFrame then
-        circleFrame.Size = UDim2.new(0, circleRadius * 2, 0, circleRadius * 2)
-    end
-end
-
-local function updateCircleVisibility()
-    if circleFrame then
-        circleFrame.Visible = showCircle
-        if predictionPoint then
-            predictionPoint.Visible = showCircle and aimEnabled
-        end
-    end
-end
-
-local function updateCircleColor(color, transparency)
-    if circleFrame then
-        local circle = circleFrame:FindFirstChild("Circle")
-        if circle then
-            local stroke = circle:FindFirstChild("UIStroke")
-            if stroke then
-                stroke.Color = color
-                stroke.Transparency = transparency
-            end
-        end
-    end
-end
-
-local function updatePredictionPoint(screenPosition)
-    if not circleFrame or not showCircle or not predictionPoint then return end
-    
-    if screenPosition and aimEnabled then
-        local screenCenter = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
-        local offset = screenPosition - screenCenter
-        
-        -- Çember içinde kalacak şekilde sınırla
-        local maxOffset = circleRadius - 6
-        if offset.Magnitude > maxOffset then
-            offset = offset.Unit * maxOffset
-        end
-        
-        predictionPoint.Position = UDim2.new(0.5, offset.X, 0.5, offset.Y)
-        predictionPoint.Visible = true
-    else
-        predictionPoint.Visible = false
-    end
-end
-
-------------------------------------------------------------
--- TAHMİN SİSTEMİ - SADECE YATAY TAHMİN
-------------------------------------------------------------
-local function predictPosition(currentPos, velocity, predictionTime)
-    -- SADECE YATAY TAHMİN (sağa-sola)
-    -- Y eksenini (yukarı-aşağı) tahmin etme, sadece X ve Z eksenlerini tahmin et
-    return Vector3.new(
-        currentPos.X + (velocity.X * predictionTime),
-        currentPos.Y,  -- Yükseklik değişmiyor
-        currentPos.Z + (velocity.Z * predictionTime)
-    )
-end
-
-------------------------------------------------------------
--- TAM UI
-------------------------------------------------------------
-local function createUI()
-    local playerGui = player:WaitForChild("PlayerGui")
-    
-    local existingUI = playerGui:FindFirstChild("UltraFocusUI")
-    if existingUI then existingUI:Destroy() end
-    
-    local screenGui = Instance.new("ScreenGui")
-    screenGui.Name = "UltraFocusUI"
-    screenGui.ResetOnSpawn = false
-    screenGui.Parent = playerGui
-
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(0, 400, 0, 800)
-    frame.Position = UDim2.new(1, -420, 0.5, -400)
-    frame.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
-    frame.BackgroundTransparency = 0.12
-    frame.BorderSizePixel = 0
-    frame.Visible = guiVisible
-    frame.Parent = screenGui
-
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 12)
-    corner.Parent = frame
-
-    -- Başlık
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -16, 0, 30)
-    title.Position = UDim2.new(0, 8, 0, 6)
-    title.BackgroundTransparency = 1
-    title.Text = "🎯 TAM AIM SİSTEMİ - YATAY TAHMİN"
-    title.TextColor3 = Color3.fromRGB(255, 255, 255)
-    title.Font = Enum.Font.SourceSansBold
-    title.TextSize = 18
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Parent = frame
-
-    -- Aim Durumu
-    statusLabel = Instance.new("TextLabel")
-    statusLabel.Size = UDim2.new(1, -16, 0, 24)
-    statusLabel.Position = UDim2.new(0, 8, 0, 42)
-    statusLabel.BackgroundTransparency = 1
-    statusLabel.Text = "Aim Assist: KAPALI | Tahmin: " .. string.format("%.2fs", predictionTime)
-    statusLabel.TextColor3 = Color3.fromRGB(255, 80, 80)
-    statusLabel.Font = Enum.Font.SourceSansBold
-    statusLabel.TextSize = 16
-    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-    statusLabel.Parent = frame
-
-    -- FOV Kontrolleri
-    local fovLabel = Instance.new("TextLabel")
-    fovLabel.Size = UDim2.new(1, -16, 0, 22)
-    fovLabel.Position = UDim2.new(0, 8, 0, 74)
-    fovLabel.BackgroundTransparency = 1
-    fovLabel.Text = "FOV: "..tostring(customFOV) .. " (30-120)"
-    fovLabel.TextColor3 = Color3.new(1,1,1)
-    fovLabel.Font = Enum.Font.SourceSans
-    fovLabel.TextSize = 14
-    fovLabel.TextXAlignment = Enum.TextXAlignment.Left
-    fovLabel.Parent = frame
-
-    local fovMinus = Instance.new("TextButton")
-    fovMinus.Size = UDim2.new(0, 60, 0, 28)
-    fovMinus.Position = UDim2.new(0, 8, 0, 102)
-    fovMinus.Text = "FOV -"
-    fovMinus.Font = Enum.Font.SourceSansBold
-    fovMinus.TextSize = 14
-    fovMinus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    fovMinus.TextColor3 = Color3.new(1,1,1)
-    fovMinus.Parent = frame
-
-    local fovPlus = Instance.new("TextButton")
-    fovPlus.Size = UDim2.new(0, 60, 0, 28)
-    fovPlus.Position = UDim2.new(0, 76, 0, 102)
-    fovPlus.Text = "FOV +"
-    fovPlus.Font = Enum.Font.SourceSansBold
-    fovPlus.TextSize = 14
-    fovPlus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    fovPlus.TextColor3 = Color3.new(1,1,1)
-    fovPlus.Parent = frame
-
-    fovMinus.MouseButton1Click:Connect(function()
-        customFOV = math.clamp(customFOV - 10, minFOV, maxFOVLimit)
-        fovLabel.Text = "FOV: "..tostring(customFOV) .. " (30-120)"
-    end)
-    fovPlus.MouseButton1Click:Connect(function()
-        customFOV = math.clamp(customFOV + 10, minFOV, maxFOVLimit)
-        fovLabel.Text = "FOV: "..tostring(customFOV) .. " (30-120)"
-    end)
-
-    -- OVERLOOK KONTROLLERİ
-    local overLabel = Instance.new("TextLabel")
-    overLabel.Size = UDim2.new(1, -16, 0, 22)
-    overLabel.Position = UDim2.new(0, 8, 0, 142)
-    overLabel.BackgroundTransparency = 1
-    overLabel.Text = "Overlook: "..string.format("%.1f", overlookOffset) .. " (-10-25)"
-    overLabel.TextColor3 = Color3.new(1,1,1)
-    overLabel.Font = Enum.Font.SourceSans
-    overLabel.TextSize = 14
-    overLabel.TextXAlignment = Enum.TextXAlignment.Left
-    overLabel.Parent = frame
-
-    local overMinus = Instance.new("TextButton")
-    overMinus.Size = UDim2.new(0, 80, 0, 28)
-    overMinus.Position = UDim2.new(0, 8, 0, 170)
-    overMinus.Text = "Over -"
-    overMinus.Font = Enum.Font.SourceSansBold
-    overMinus.TextSize = 14
-    overMinus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    overMinus.TextColor3 = Color3.new(1,1,1)
-    overMinus.Parent = frame
-
-    local overPlus = Instance.new("TextButton")
-    overPlus.Size = UDim2.new(0, 80, 0, 28)
-    overPlus.Position = UDim2.new(0, 96, 0, 170)
-    overPlus.Text = "Over +"
-    overPlus.Font = Enum.Font.SourceSansBold
-    overPlus.TextSize = 14
-    overPlus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    overPlus.TextColor3 = Color3.new(1,1,1)
-    overPlus.Parent = frame
-
-    overMinus.MouseButton1Click:Connect(function()
-        overlookOffset = math.clamp(overlookOffset - 0.5, minOverlook, maxOverlook)
-        overLabel.Text = "Overlook: "..string.format("%.1f", overlookOffset) .. " (-10-25)"
-    end)
-    
-    overPlus.MouseButton1Click:Connect(function()
-        overlookOffset = math.clamp(overlookOffset + 0.5, minOverlook, maxOverlook)
-        overLabel.Text = "Overlook: "..string.format("%.1f", overlookOffset) .. " (-10-25)"
-    end)
-
-    -- ÇEMBER YARIÇAPI
-    local radiusLabel = Instance.new("TextLabel")
-    radiusLabel.Size = UDim2.new(1, -16, 0, 22)
-    radiusLabel.Position = UDim2.new(0, 8, 0, 210)
-    radiusLabel.BackgroundTransparency = 1
-    radiusLabel.Text = "Çember Yarıçapı: "..tostring(circleRadius) .. "px"
-    radiusLabel.TextColor3 = Color3.new(1,1,1)
-    radiusLabel.Font = Enum.Font.SourceSans
-    radiusLabel.TextSize = 14
-    radiusLabel.TextXAlignment = Enum.TextXAlignment.Left
-    radiusLabel.Parent = frame
-
-    local radiusMinus = Instance.new("TextButton")
-    radiusMinus.Size = UDim2.new(0, 80, 0, 28)
-    radiusMinus.Position = UDim2.new(0, 8, 0, 238)
-    radiusMinus.Text = "Yarıçap -"
-    radiusMinus.Font = Enum.Font.SourceSansBold
-    radiusMinus.TextSize = 14
-    radiusMinus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    radiusMinus.TextColor3 = Color3.new(1,1,1)
-    radiusMinus.Parent = frame
-
-    local radiusPlus = Instance.new("TextButton")
-    radiusPlus.Size = UDim2.new(0, 80, 0, 28)
-    radiusPlus.Position = UDim2.new(0, 96, 0, 238)
-    radiusPlus.Text = "Yarıçap +"
-    radiusPlus.Font = Enum.Font.SourceSansBold
-    radiusPlus.TextSize = 14
-    radiusPlus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    radiusPlus.TextColor3 = Color3.new(1,1,1)
-    radiusPlus.Parent = frame
-
-    radiusMinus.MouseButton1Click:Connect(function()
-        circleRadius = math.clamp(circleRadius - 20, 50, 300)
-        radiusLabel.Text = "Çember Yarıçapı: "..tostring(circleRadius) .. "px"
-        updateCircleSize()
-    end)
-    
-    radiusPlus.MouseButton1Click:Connect(function()
-        circleRadius = math.clamp(circleRadius + 20, 50, 300)
-        radiusLabel.Text = "Çember Yarıçapı: "..tostring(circleRadius) .. "px"
-        updateCircleSize()
-    end)
-
-    -- AIM GÜCÜ
-    local strengthLabel = Instance.new("TextLabel")
-    strengthLabel.Size = UDim2.new(1, -16, 0, 22)
-    strengthLabel.Position = UDim2.new(0, 8, 0, 278)
-    strengthLabel.BackgroundTransparency = 1
-    strengthLabel.Text = "Aim Gücü: "..string.format("%.2f", aimStrength) .. " (0.01-1.0)"
-    strengthLabel.TextColor3 = Color3.new(1,1,1)
-    strengthLabel.Font = Enum.Font.SourceSans
-    strengthLabel.TextSize = 14
-    strengthLabel.TextXAlignment = Enum.TextXAlignment.Left
-    strengthLabel.Parent = frame
-
-    local strengthMinus = Instance.new("TextButton")
-    strengthMinus.Size = UDim2.new(0, 80, 0, 28)
-    strengthMinus.Position = UDim2.new(0, 8, 0, 306)
-    strengthMinus.Text = "Güç -"
-    strengthMinus.Font = Enum.Font.SourceSansBold
-    strengthMinus.TextSize = 14
-    strengthMinus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    strengthMinus.TextColor3 = Color3.new(1,1,1)
-    strengthMinus.Parent = frame
-
-    local strengthPlus = Instance.new("TextButton")
-    strengthPlus.Size = UDim2.new(0, 80, 0, 28)
-    strengthPlus.Position = UDim2.new(0, 96, 0, 306)
-    strengthPlus.Text = "Güç +"
-    strengthPlus.Font = Enum.Font.SourceSansBold
-    strengthPlus.TextSize = 14
-    strengthPlus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    strengthPlus.TextColor3 = Color3.new(1,1,1)
-    strengthPlus.Parent = frame
-
-    strengthMinus.MouseButton1Click:Connect(function()
-        aimStrength = math.clamp(aimStrength - 0.01, 0.01, 1.0)
-        strengthLabel.Text = "Aim Gücü: "..string.format("%.2f", aimStrength) .. " (0.01-1.0)"
-    end)
-    
-    strengthPlus.MouseButton1Click:Connect(function()
-        aimStrength = math.clamp(aimStrength + 0.01, 0.01, 1.0)
-        strengthLabel.Text = "Aim Gücü: "..string.format("%.2f", aimStrength) .. " (0.01-1.0)"
-    end)
-
-    -- TAHMİN SÜRESİ
-    local predictionLabel = Instance.new("TextLabel")
-    predictionLabel.Size = UDim2.new(1, -16, 0, 22)
-    predictionLabel.Position = UDim2.new(0, 8, 0, 346)
-    predictionLabel.BackgroundTransparency = 1
-    predictionLabel.Text = "Tahmin Süresi: "..string.format("%.2f", predictionTime) .. "s (0.1-1.0)"
-    predictionLabel.TextColor3 = Color3.new(1,1,1)
-    predictionLabel.Font = Enum.Font.SourceSans
-    predictionLabel.TextSize = 14
-    predictionLabel.TextXAlignment = Enum.TextXAlignment.Left
-    predictionLabel.Parent = frame
-
-    local predictionMinus = Instance.new("TextButton")
-    predictionMinus.Size = UDim2.new(0, 80, 0, 28)
-    predictionMinus.Position = UDim2.new(0, 8, 0, 374)
-    predictionMinus.Text = "Tahmin -"
-    predictionMinus.Font = Enum.Font.SourceSansBold
-    predictionMinus.TextSize = 14
-    predictionMinus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    predictionMinus.TextColor3 = Color3.new(1,1,1)
-    predictionMinus.Parent = frame
-
-    local predictionPlus = Instance.new("TextButton")
-    predictionPlus.Size = UDim2.new(0, 80, 0, 28)
-    predictionPlus.Position = UDim2.new(0, 96, 0, 374)
-    predictionPlus.Text = "Tahmin +"
-    predictionPlus.Font = Enum.Font.SourceSansBold
-    predictionPlus.TextSize = 14
-    predictionPlus.BackgroundColor3 = Color3.fromRGB(70,70,70)
-    predictionPlus.TextColor3 = Color3.new(1,1,1)
-    predictionPlus.Parent = frame
-
-    predictionMinus.MouseButton1Click:Connect(function()
-        predictionTime = math.clamp(predictionTime - 0.05, minPredictionTime, maxPredictionTime)
-        predictionLabel.Text = "Tahmin Süresi: "..string.format("%.2f", predictionTime) .. "s (0.1-1.0)"
-        if statusLabel then
-            statusLabel.Text = "Aim Assist: " .. (aimEnabled and "AÇIK" or "KAPALI") .. " | Tahmin: " .. string.format("%.2fs", predictionTime)
-        end
-    end)
-    
-    predictionPlus.MouseButton1Click:Connect(function()
-        predictionTime = math.clamp(predictionTime + 0.05, minPredictionTime, maxPredictionTime)
-        predictionLabel.Text = "Tahmin Süresi: "..string.format("%.2f", predictionTime) .. "s (0.1-1.0)"
-        if statusLabel then
-            statusLabel.Text = "Aim Assist: " .. (aimEnabled and "AÇIK" or "KAPALI") .. " | Tahmin: " .. string.format("%.2fs", predictionTime)
-        end
-    end)
-
-    -- ÇEMBER GÖRÜNÜRLÜĞÜ
-    local circleToggle = Instance.new("TextButton")
-    circleToggle.Size = UDim2.new(0, 180, 0, 36)
-    circleToggle.Position = UDim2.new(0.5, -90, 0, 412)
-    circleToggle.Text = showCircle and "Çemberi Gizle" or "Çemberi Göster"
-    circleToggle.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
-    circleToggle.TextColor3 = Color3.new(1,1,1)
-    circleToggle.Font = Enum.Font.SourceSansBold
-    circleToggle.TextSize = 14
-    circleToggle.Parent = frame
-
-    circleToggle.MouseButton1Click:Connect(function()
-        showCircle = not showCircle
-        circleToggle.Text = showCircle and "Çemberi Gizle" or "Çemberi Göster"
-        updateCircleVisibility()
-    end)
-
-    -- FOCUS OYUNCU LİSTESİ
-    local listLabel = Instance.new("TextLabel")
-    listLabel.Size = UDim2.new(1, -16, 0, 20)
-    listLabel.Position = UDim2.new(0, 8, 0, 460)
-    listLabel.BackgroundTransparency = 1
-    listLabel.Text = "Focus (Tekli Seçim):"
-    listLabel.TextColor3 = Color3.new(1,1,1)
-    listLabel.Font = Enum.Font.SourceSans
-    listLabel.TextSize = 14
-    listLabel.TextXAlignment = Enum.TextXAlignment.Left
-    listLabel.Parent = frame
-
-    -- Focus Temizle Butonu
-    local clearBtn = Instance.new("TextButton")
-    clearBtn.Size = UDim2.new(0, 80, 0, 24)
-    clearBtn.Position = UDim2.new(1, -88, 0, 460)
-    clearBtn.Text = "Focus Temizle"
-    clearBtn.BackgroundColor3 = Color3.fromRGB(120, 50, 50)
-    clearBtn.TextColor3 = Color3.new(1,1,1)
-    clearBtn.Font = Enum.Font.SourceSansBold
-    clearBtn.TextSize = 12
-    clearBtn.Parent = frame
-
-    clearBtn.MouseButton1Click:Connect(function()
-        focusPlayer = nil
-        focusName = nil
-        StarterGui:SetCore("SendNotification",{
-            Title="Focus Temizlendi", 
-            Text="Tüm oyunculara odaklanma aktif", 
-            Duration=1.5
-        })
-        refreshList()
-    end)
-
-    local scroll = Instance.new("ScrollingFrame")
-    scroll.Size = UDim2.new(1, -16, 0, 100)
-    scroll.Position = UDim2.new(0, 8, 0, 488)
-    scroll.CanvasSize = UDim2.new(0,0,0,0)
-    scroll.BackgroundTransparency = 0.45
-    scroll.BackgroundColor3 = Color3.fromRGB(40,40,40)
-    scroll.BorderSizePixel = 0
-    scroll.ScrollBarThickness = 6
-    scroll.Parent = frame
-
-    local uiListLayout = Instance.new("UIListLayout", scroll)
-    uiListLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    uiListLayout.Padding = UDim.new(0,4)
-
-    local function updateCanvasSize()
-        scroll.CanvasSize = UDim2.new(0,0,0, uiListLayout.AbsoluteContentSize.Y + 8)
-    end
-
-    local function refreshList()
-        for _, child in ipairs(scroll:GetChildren()) do
-            if child:IsA("Frame") then child:Destroy() end
-        end
-
-        for _, pl in ipairs(Players:GetPlayers()) do
-            if pl ~= player then
-                local frame = Instance.new("Frame")
-                frame.Size = UDim2.new(1, -8, 0, 30)
-                frame.BackgroundTransparency = 0.5
-                frame.BackgroundColor3 = Color3.fromRGB(60,60,60)
-                frame.Parent = scroll
-
-                local corner = Instance.new("UICorner")
-                corner.CornerRadius = UDim.new(0, 6)
-                corner.Parent = frame
-
-                local nameLabel = Instance.new("TextLabel")
-                nameLabel.Text = pl.Name
-                nameLabel.Size = UDim2.new(0, 200, 1, 0)
-                nameLabel.Position = UDim2.new(0, 8, 0, 0)
-                nameLabel.BackgroundTransparency = 1
-                nameLabel.TextColor3 = (focusPlayer == pl) and Color3.fromRGB(255,100,100) or Color3.new(1,1,1)
-                nameLabel.Font = Enum.Font.SourceSans
-                nameLabel.TextSize = 14
-                nameLabel.TextXAlignment = Enum.TextXAlignment.Left
-                nameLabel.Parent = frame
-
-                local focusBtn = Instance.new("TextButton")
-                focusBtn.Text = "Focus"
-                focusBtn.Size = UDim2.new(0, 60, 0, 22)
-                focusBtn.Position = UDim2.new(1, -140, 0, 4)
-                focusBtn.BackgroundColor3 = (focusPlayer == pl) and Color3.fromRGB(255,50,50) or Color3.fromRGB(80,80,80)
-                focusBtn.TextColor3 = Color3.new(1,1,1)
-                focusBtn.Font = Enum.Font.SourceSansBold
-                focusBtn.TextSize = 12
-                focusBtn.Parent = frame
-
-                local focusCorner = Instance.new("UICorner")
-                focusCorner.CornerRadius = UDim.new(0, 4)
-                focusCorner.Parent = focusBtn
-
-                local whitelistBtn = Instance.new("TextButton")
-                whitelistBtn.Text = whitelist[pl] and "✓ WL" or "WL"
-                whitelistBtn.Size = UDim2.new(0, 60, 0, 22)
-                whitelistBtn.Position = UDim2.new(1, -70, 0, 4)
-                whitelistBtn.BackgroundColor3 = whitelist[pl] and Color3.fromRGB(50,200,50) or Color3.fromRGB(80,80,80)
-                whitelistBtn.TextColor3 = Color3.new(1,1,1)
-                whitelistBtn.Font = Enum.Font.SourceSansBold
-                whitelistBtn.TextSize = 12
-                whitelistBtn.Parent = frame
-
-                local whitelistCorner = Instance.new("UICorner")
-                whitelistCorner.CornerRadius = UDim.new(0, 4)
-                whitelistCorner.Parent = whitelistBtn
-
-                focusBtn.MouseButton1Click:Connect(function()
-                    focusPlayer = pl
-                    focusName = pl.Name
-                    StarterGui:SetCore("SendNotification",{
-                        Title="Focus Seçildi", 
-                        Text="Focus: "..pl.Name, 
-                        Duration=1.5
-                    })
-                    refreshList()
-                end)
-
-                whitelistBtn.MouseButton1Click:Connect(function()
-                    if whitelist[pl] then
-                        whitelist[pl] = nil
-                        StarterGui:SetCore("SendNotification",{
-                            Title="Whitelist", 
-                            Text=pl.Name .. " whitelist'ten çıkarıldı", 
-                            Duration=1.5
-                        })
-                    else
-                        whitelist[pl] = true
-                        StarterGui:SetCore("SendNotification",{
-                            Title="Whitelist", 
-                            Text=pl.Name .. " whitelist'e eklendi", 
-                            Duration=1.5
-                        })
-                    end
-                    refreshList()
-                end)
-            end
-        end
-        updateCanvasSize()
-    end
-
-    Players.PlayerAdded:Connect(refreshList)
-    Players.PlayerRemoving:Connect(refreshList)
-    refreshList()
-
-    -- WHITELIST BÖLÜMÜ
-    local whitelistLabel = Instance.new("TextLabel")
-    whitelistLabel.Size = UDim2.new(1, -16, 0, 20)
-    whitelistLabel.Position = UDim2.new(0, 8, 0, 600)
-    whitelistLabel.BackgroundTransparency = 1
-    whitelistLabel.Text = "Whitelist (Çoklu Seçim):"
-    whitelistLabel.TextColor3 = Color3.new(1,1,1)
-    whitelistLabel.Font = Enum.Font.SourceSans
-    whitelistLabel.TextSize = 14
-    whitelistLabel.TextXAlignment = Enum.TextXAlignment.Left
-    whitelistLabel.Parent = frame
-
-    -- Whitelist Temizle Butonu
-    local whitelistClearBtn = Instance.new("TextButton")
-    whitelistClearBtn.Size = UDim2.new(0, 80, 0, 24)
-    whitelistClearBtn.Position = UDim2.new(1, -88, 0, 600)
-    whitelistClearBtn.Text = "WL Temizle"
-    whitelistClearBtn.BackgroundColor3 = Color3.fromRGB(120, 50, 50)
-    whitelistClearBtn.TextColor3 = Color3.new(1,1,1)
-    whitelistClearBtn.Font = Enum.Font.SourceSansBold
-    whitelistClearBtn.TextSize = 12
-    whitelistClearBtn.Parent = frame
-
-    whitelistClearBtn.MouseButton1Click:Connect(function()
-        whitelist = {}
-        StarterGui:SetCore("SendNotification",{
-            Title="Whitelist Temizlendi", 
-            Text="Tüm oyuncular whitelist'ten çıkarıldı", 
-            Duration=1.5
-        })
-        refreshList()
-    end)
-
-    local whitelistScroll = Instance.new("ScrollingFrame")
-    whitelistScroll.Size = UDim2.new(1, -16, 0, 100)
-    whitelistScroll.Position = UDim2.new(0, 8, 0, 628)
-    whitelistScroll.CanvasSize = UDim2.new(0,0,0,0)
-    whitelistScroll.BackgroundTransparency = 0.45
-    whitelistScroll.BackgroundColor3 = Color3.fromRGB(40,40,40)
-    whitelistScroll.BorderSizePixel = 0
-    whitelistScroll.ScrollBarThickness = 6
-    whitelistScroll.Parent = frame
-
-    local whitelistUIListLayout = Instance.new("UIListLayout", whitelistScroll)
-    whitelistUIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    whitelistUIListLayout.Padding = UDim.new(0,4)
-
-    local function updateWhitelistCanvasSize()
-        whitelistScroll.CanvasSize = UDim2.new(0,0,0, whitelistUIListLayout.AbsoluteContentSize.Y + 8)
-    end
-
-    local function refreshWhitelistDisplay()
-        for _, child in ipairs(whitelistScroll:GetChildren()) do
-            if child:IsA("Frame") then child:Destroy() end
-        end
-
-        for pl, _ in pairs(whitelist) do
-            if pl ~= player and pl:IsA("Player") then
-                local frame = Instance.new("Frame")
-                frame.Size = UDim2.new(1, -8, 0, 30)
-                frame.BackgroundTransparency = 0.5
-                frame.BackgroundColor3 = Color3.fromRGB(60,100,60)
-                frame.Parent = whitelistScroll
-
-                local corner = Instance.new("UICorner")
-                corner.CornerRadius = UDim.new(0, 6)
-                corner.Parent = frame
-
-                local nameLabel = Instance.new("TextLabel")
-                nameLabel.Text = pl.Name
-                nameLabel.Size = UDim2.new(0, 200, 1, 0)
-                nameLabel.Position = UDim2.new(0, 8, 0, 0)
-                nameLabel.BackgroundTransparency = 1
-                nameLabel.TextColor3 = Color3.new(1,1,1)
-                nameLabel.Font = Enum.Font.SourceSans
-                nameLabel.TextSize = 14
-                nameLabel.TextXAlignment = Enum.TextXAlignment.Left
-                nameLabel.Parent = frame
-
-                local removeBtn = Instance.new("TextButton")
-                removeBtn.Text = "Kaldır"
-                removeBtn.Size = UDim2.new(0, 60, 0, 22)
-                removeBtn.Position = UDim2.new(1, -70, 0, 4)
-                removeBtn.BackgroundColor3 = Color3.fromRGB(200,50,50)
-                removeBtn.TextColor3 = Color3.new(1,1,1)
-                removeBtn.Font = Enum.Font.SourceSansBold
-                removeBtn.TextSize = 12
-                removeBtn.Parent = frame
-
-                local removeCorner = Instance.new("UICorner")
-                removeCorner.CornerRadius = UDim.new(0, 4)
-                removeCorner.Parent = removeBtn
-
-                removeBtn.MouseButton1Click:Connect(function()
-                    whitelist[pl] = nil
-                    StarterGui:SetCore("SendNotification",{
-                        Title="Whitelist", 
-                        Text=pl.Name .. " whitelist'ten çıkarıldı", 
-                        Duration=1.5
-                    })
-                    refreshList()
-                    refreshWhitelistDisplay()
-                end)
-            end
-        end
-        updateWhitelistCanvasSize()
-    end
-
-    -- Whitelist değiştiğinde görüntüyü güncelle
-    local function onWhitelistChanged()
-        refreshList()
-        refreshWhitelistDisplay()
-    end
-
-    -- Oyuncu eklendiğinde/çıkarıldığında listeleri güncelle
-    Players.PlayerAdded:Connect(onWhitelistChanged)
-    Players.PlayerRemoving:Connect(onWhitelistChanged)
-
-    guiFrame = frame
-    
-    return frame
-end
-
-------------------------------------------------------------
--- HEDEF BULMA VE TAHMİN SİSTEMİ
-------------------------------------------------------------
-local function getScreenPosition(position)
-    local vector, onScreen = camera:WorldToViewportPoint(position)
-    return Vector2.new(vector.X, vector.Y), onScreen, vector.Z
-end
-
-local function getCharactersInCircle()
-    local targets = {}
-    local screenCenter = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
-    
-    local function processPlayer(plr)
-        if plr.Character then
-            local humanoid = plr.Character:FindFirstChild("Humanoid")
-            local rootPart = plr.Character:FindFirstChild("HumanoidRootPart")
-            
-            if humanoid and humanoid.Health > 0 and rootPart then
-                -- Whitelist kontrolü
-                if whitelist[plr] then
-                    return
-                end
-                
-                local screenPos, onScreen, depth = getScreenPosition(rootPart.Position)
-                
-                if onScreen and depth > 0 then
-                    local distanceToCenter = (screenPos - screenCenter).Magnitude
-                    
-                    if distanceToCenter <= circleRadius then
-                        local realDistance = (rootPart.Position - camera.CFrame.Position).Magnitude
-                        if realDistance <= maxDistance then
-                            
-                            -- Gelecek pozisyonunu tahmin et (SADECE YATAY)
-                            local predictedPosition = predictPosition(
-                                rootPart.Position,
-                                rootPart.Velocity,
-                                predictionTime
-                            )
-                            
-                            -- Tahmin edilen pozisyonun ekrandaki yerini bul
-                            local predictedScreenPos, predictedOnScreen = getScreenPosition(predictedPosition)
-                            
-                            table.insert(targets, {
-                                player = plr,
-                                rootPart = rootPart,
-                                predictedPosition = predictedPosition,
-                                predictedScreenPos = predictedScreenPos,
-                                predictedOnScreen = predictedOnScreen,
-                                velocity = rootPart.Velocity,
-                                distanceToCenter = distanceToCenter,
-                                realDistance = realDistance,
-                                screenPos = screenPos,
-                                onScreen = onScreen
-                            })
-                        end
-                    end
-                end
-            end
-        end
-    end
-    
-    if focusPlayer then
-        processPlayer(focusPlayer)
-    else
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= player then
-                processPlayer(plr)
-            end
-        end
-    end
-    
-    -- En yakın hedefi bul
-    table.sort(targets, function(a, b)
-        return a.distanceToCenter < b.distanceToCenter
-    end)
-    
-    return targets
-end
-
-local function smoothAimToPosition(targetPosition)
-    local currentCFrame = camera.CFrame
-    local currentLook = currentCFrame.LookVector
-    local targetDirection = (targetPosition - currentCFrame.Position).Unit
-    
-    -- Yumuşak aim
-    local smoothedDirection = currentLook:Lerp(targetDirection, aimStrength)
-    
-    -- Overlook uygula (sadece yükseklik ayarı)
-    local currentCamPos = currentCFrame.Position
-    local newCamPos = Vector3.new(
-        currentCamPos.X,
-        currentCamPos.Y + overlookOffset,
-        currentCamPos.Z
-    )
-    
-    return CFrame.new(newCamPos, newCamPos + smoothedDirection)
-end
-
-------------------------------------------------------------
--- INPUT SİSTEMİ
-------------------------------------------------------------
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    
-    if input.KeyCode == Enum.KeyCode.RightAlt then
-        aimEnabled = not aimEnabled
-        
-        if statusLabel then
-            statusLabel.Text = "Aim Assist: " .. (aimEnabled and "AÇIK" or "KAPALI") .. " | Tahmin: " .. string.format("%.2fs", predictionTime)
-            statusLabel.TextColor3 = aimEnabled and Color3.fromRGB(48, 255, 119) or Color3.fromRGB(255, 80, 80)
-        end
-        
-        StarterGui:SetCore("SendNotification",{
-            Title="Aim Assist", 
-            Text=(aimEnabled and "AÇIK" or "KAPALI") .. 
-                 " | FOV: " .. customFOV .. 
-                 " | Overlook: " .. string.format("%.1f", overlookOffset) ..
-                 " | Güç: " .. string.format("%.2f", aimStrength) ..
-                 " | Tahmin Süresi: " .. string.format("%.2fs", predictionTime),
-            Duration=2
-        })
-        
-    elseif input.KeyCode == Enum.KeyCode.RightShift then
-        guiVisible = not guiVisible
-        if guiFrame then guiFrame.Visible = guiVisible end
-        
-    elseif input.KeyCode == Enum.KeyCode.Delete then
-        focusPlayer = nil
-        focusName = nil
-        StarterGui:SetCore("SendNotification",{
-            Title="Focus Temizlendi", 
-            Text="Tüm oyunculara odaklanma aktif", 
-            Duration=1.5
-        })
-        if createUI then createUI() end
-        
-    elseif input.KeyCode == Enum.KeyCode.PageUp then
-        overlookOffset = math.clamp(overlookOffset + 2.0, minOverlook, maxOverlook)
-        StarterGui:SetCore("SendNotification",{
-            Title="Overlook",
-            Text="Overlook: " .. string.format("%.1f", overlookOffset),
-            Duration=1
-        })
-        
-    elseif input.KeyCode == Enum.KeyCode.PageDown then
-        overlookOffset = math.clamp(overlookOffset - 2.0, minOverlook, maxOverlook)
-        StarterGui:SetCore("SendNotification",{
-            Title="Overlook",
-            Text="Overlook: " .. string.format("%.1f", overlookOffset),
-            Duration=1
-        })
-        
-    elseif input.KeyCode == Enum.KeyCode.Home then
-        overlookOffset = 2.0
-        StarterGui:SetCore("SendNotification",{
-            Title="Overlook Reset",
-            Text="Overlook sıfırlandı",
-            Duration=1
-        })
-        
-    elseif input.KeyCode == Enum.KeyCode.Insert then
-        predictionTime = math.clamp(predictionTime + 0.1, minPredictionTime, maxPredictionTime)
-        if statusLabel then
-            statusLabel.Text = "Aim Assist: " .. (aimEnabled and "AÇIK" or "KAPALI") .. " | Tahmin: " .. string.format("%.2fs", predictionTime)
-        end
-        StarterGui:SetCore("SendNotification",{
-            Title="Tahmin Süresi",
-            Text="Tahmin Süresi: " .. string.format("%.2fs", predictionTime),
-            Duration=1
-        })
-        
-    elseif input.KeyCode == Enum.KeyCode.End then
-        predictionTime = math.clamp(predictionTime - 0.1, minPredictionTime, maxPredictionTime)
-        if statusLabel then
-            statusLabel.Text = "Aim Assist: " .. (aimEnabled and "AÇIK" or "KAPALI") .. " | Tahmin: " .. string.format("%.2fs", predictionTime)
-        end
-        StarterGui:SetCore("SendNotification",{
-            Title="Tahmin Süresi",
-            Text="Tahmin Süresi: " .. string.format("%.2fs", predictionTime),
-            Duration=1
-        })
+local TweenService = game:GetService("TweenService")
+
+-- Ana GUI'yi oluştur
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ZongliKeySystem"
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 999
+
+-- Doğrudan CoreGui'ye ekle
+ScreenGui.Parent = game:GetService("CoreGui")
+
+-- Ana pencere
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 400, 0, 350)
+MainFrame.Position = UDim2.new(0.5, -200, 0.5, -175)
+MainFrame.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+MainFrame.BorderSizePixel = 0
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(0, 8)
+UICorner.Parent = MainFrame
+
+-- Başlık çubuğu
+local TopBar = Instance.new("Frame")
+TopBar.Name = "TopBar"
+TopBar.Size = UDim2.new(1, 0, 0, 40)
+TopBar.Position = UDim2.new(0, 0, 0, 0)
+TopBar.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
+TopBar.BorderSizePixel = 0
+TopBar.Parent = MainFrame
+
+local Title = Instance.new("TextLabel")
+Title.Name = "Title"
+Title.Size = UDim2.new(1, -40, 1, 0)
+Title.Position = UDim2.new(0, 15, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "ZONGLI HUB"
+Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 16
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TopBar
+
+local Subtitle = Instance.new("TextLabel")
+Subtitle.Name = "Subtitle"
+Subtitle.Size = UDim2.new(1, -40, 1, 0)
+Subtitle.Position = UDim2.new(0, 15, 0, 20)
+Subtitle.BackgroundTransparency = 1
+Subtitle.Text = "KEY SYSTEM"
+Subtitle.TextColor3 = Color3.fromRGB(200, 200, 200)
+Subtitle.Font = Enum.Font.Gotham
+Subtitle.TextSize = 12
+Subtitle.TextXAlignment = Enum.TextXAlignment.Left
+Subtitle.Parent = TopBar
+
+-- Kapatma butonu
+local CloseButton = Instance.new("TextButton")
+CloseButton.Name = "CloseButton"
+CloseButton.Size = UDim2.new(0, 30, 0, 30)
+CloseButton.Position = UDim2.new(1, -35, 0, 5)
+CloseButton.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+CloseButton.BorderSizePixel = 0
+CloseButton.Text = "×"
+CloseButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseButton.Font = Enum.Font.GothamBold
+CloseButton.TextSize = 20
+CloseButton.Parent = TopBar
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 4)
+CloseCorner.Parent = CloseButton
+
+CloseButton.MouseButton1Click:Connect(function()
+    ScreenGui:Destroy()
+end)
+
+-- İçerik alanı
+local Content = Instance.new("Frame")
+Content.Name = "Content"
+Content.Size = UDim2.new(1, -30, 1, -70)
+Content.Position = UDim2.new(0, 15, 0, 55)
+Content.BackgroundTransparency = 1
+Content.Parent = MainFrame
+
+-- Anahtar giriş kutusu
+local KeyInputFrame = Instance.new("Frame")
+KeyInputFrame.Name = "KeyInputFrame"
+KeyInputFrame.Size = UDim2.new(1, 0, 0, 50)
+KeyInputFrame.Position = UDim2.new(0, 0, 0, 0)
+KeyInputFrame.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+KeyInputFrame.BorderSizePixel = 0
+KeyInputFrame.Parent = Content
+
+local KeyInputCorner = Instance.new("UICorner")
+KeyInputCorner.CornerRadius = UDim.new(0, 6)
+KeyInputCorner.Parent = KeyInputFrame
+
+local KeyLabel = Instance.new("TextLabel")
+KeyLabel.Name = "KeyLabel"
+KeyLabel.Size = UDim2.new(1, -20, 0, 20)
+KeyLabel.Position = UDim2.new(0, 10, 0, 5)
+KeyLabel.BackgroundTransparency = 1
+KeyLabel.Text = "Key"
+KeyLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+KeyLabel.Font = Enum.Font.Gotham
+KeyLabel.TextSize = 12
+KeyLabel.TextXAlignment = Enum.TextXAlignment.Left
+KeyLabel.Parent = KeyInputFrame
+
+local KeyTextBox = Instance.new("TextBox")
+KeyTextBox.Name = "KeyTextBox"
+KeyTextBox.Size = UDim2.new(1, -20, 0, 20)
+KeyTextBox.Position = UDim2.new(0, 10, 0, 25)
+KeyTextBox.BackgroundTransparency = 1
+KeyTextBox.Text = ""
+KeyTextBox.PlaceholderText = "Enter your key here..."
+KeyTextBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+KeyTextBox.Font = Enum.Font.Gotham
+KeyTextBox.TextSize = 14
+KeyTextBox.TextXAlignment = Enum.TextXAlignment.Left
+KeyTextBox.ClearTextOnFocus = false
+KeyTextBox.Parent = KeyInputFrame
+
+-- Note/Bilgi alanı
+local NoteFrame = Instance.new("Frame")
+NoteFrame.Name = "NoteFrame"
+NoteFrame.Size = UDim2.new(1, 0, 0, 80)
+NoteFrame.Position = UDim2.new(0, 0, 0, 60)
+NoteFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+NoteFrame.BorderSizePixel = 0
+NoteFrame.Parent = Content
+
+local NoteCorner = Instance.new("UICorner")
+NoteCorner.CornerRadius = UDim.new(0, 6)
+NoteCorner.Parent = NoteFrame
+
+local NoteTitle = Instance.new("TextLabel")
+NoteTitle.Name = "NoteTitle"
+NoteTitle.Size = UDim2.new(1, -20, 0, 20)
+NoteTitle.Position = UDim2.new(0, 10, 0, 5)
+NoteTitle.BackgroundTransparency = 1
+NoteTitle.Text = "Get Key"
+NoteTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+NoteTitle.Font = Enum.Font.GothamBold
+NoteTitle.TextSize = 14
+NoteTitle.TextXAlignment = Enum.TextXAlignment.Left
+NoteTitle.Parent = NoteFrame
+
+local NoteText = Instance.new("TextLabel")
+NoteText.Name = "NoteText"
+NoteText.Size = UDim2.new(1, -20, 0, 50)
+NoteText.Position = UDim2.new(0, 10, 0, 25)
+NoteText.BackgroundTransparency = 1
+NoteText.Text = "Join our Discord server to get the key!\nhttps://discord.gg/hHd6vtKM"
+NoteText.TextColor3 = Color3.fromRGB(200, 200, 200)
+NoteText.Font = Enum.Font.Gotham
+NoteText.TextSize = 12
+NoteText.TextXAlignment = Enum.TextXAlignment.Left
+NoteText.TextYAlignment = Enum.TextYAlignment.Top
+NoteText.TextWrapped = true
+NoteText.Parent = NoteFrame
+
+-- Butonlar
+local ButtonsFrame = Instance.new("Frame")
+ButtonsFrame.Name = "ButtonsFrame"
+ButtonsFrame.Size = UDim2.new(1, 0, 0, 40)
+ButtonsFrame.Position = UDim2.new(0, 0, 0, 150)
+ButtonsFrame.BackgroundTransparency = 1
+ButtonsFrame.Parent = Content
+
+-- Discord butonu
+local DiscordButton = Instance.new("TextButton")
+DiscordButton.Name = "DiscordButton"
+DiscordButton.Size = UDim2.new(0.48, 0, 1, 0)
+DiscordButton.Position = UDim2.new(0, 0, 0, 0)
+DiscordButton.BackgroundColor3 = Color3.fromRGB(88, 101, 242)
+DiscordButton.BorderSizePixel = 0
+DiscordButton.Text = "🔗 DISCORD"
+DiscordButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+DiscordButton.Font = Enum.Font.Gotham
+DiscordButton.TextSize = 14
+DiscordButton.Parent = ButtonsFrame
+
+local DiscordCorner = Instance.new("UICorner")
+DiscordCorner.CornerRadius = UDim.new(0, 6)
+DiscordCorner.Parent = DiscordButton
+
+-- Giriş butonu
+local SubmitButton = Instance.new("TextButton")
+SubmitButton.Name = "SubmitButton"
+SubmitButton.Size = UDim2.new(0.48, 0, 1, 0)
+SubmitButton.Position = UDim2.new(0.52, 0, 0, 0)
+SubmitButton.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+SubmitButton.BorderSizePixel = 0
+SubmitButton.Text = "SUBMIT"
+SubmitButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+SubmitButton.Font = Enum.Font.GothamBold
+SubmitButton.TextSize = 14
+SubmitButton.Parent = ButtonsFrame
+
+local SubmitCorner = Instance.new("UICorner")
+SubmitCorner.CornerRadius = UDim.new(0, 6)
+SubmitCorner.Parent = SubmitButton
+
+-- Hata mesajı
+local ErrorLabel = Instance.new("TextLabel")
+ErrorLabel.Name = "ErrorLabel"
+ErrorLabel.Size = UDim2.new(1, 0, 0, 20)
+ErrorLabel.Position = UDim2.new(0, 0, 0, 200)
+ErrorLabel.BackgroundTransparency = 1
+ErrorLabel.Text = ""
+ErrorLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+ErrorLabel.Font = Enum.Font.Gotham
+ErrorLabel.TextSize = 12
+ErrorLabel.TextXAlignment = Enum.TextXAlignment.Center
+ErrorLabel.Visible = false
+ErrorLabel.Parent = Content
+
+-- Pencereyi sürüklenebilir yap
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+TopBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = MainFrame.Position
     end
 end)
 
-------------------------------------------------------------
--- BAŞLATMA
-------------------------------------------------------------
-createAimCircle()
-createUI()
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - dragStart
+        MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
 
--- Ana döngü
-RunService.RenderStepped:Connect(function()
-    -- FOV'u güncelle
-    pcall(function()
-        camera.FieldOfView = customFOV
-    end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = false
+    end
+end)
+
+-- Discord butonu işlevi
+DiscordButton.MouseButton1Click:Connect(function()
+    local discordLink = "https://discord.gg/hHd6vtKM"
     
-    -- Çember görünürlüğü
-    if circleFrame then
-        circleFrame.Visible = showCircle
+    -- Clipboard için farklı yöntemler dene
+    local copied = false
+    
+    -- Method 1: setclipboard
+    if not copied then
+        local success = pcall(function()
+            if setclipboard then
+                setclipboard(discordLink)
+                copied = true
+            end
+        end)
     end
     
-    -- Aim sistemi
-    if aimEnabled then
-        local targets = getCharactersInCircle()
-        
-        if #targets > 0 then
-            local bestTarget = targets[1]
-            
-            -- TAHMİN EDİLMİŞ POZİSYONA NİŞAN AL (SADECE YATAY)
-            camera.CFrame = smoothAimToPosition(bestTarget.predictedPosition)
-            
-            -- Tahmin noktasını güncelle
-            local predictedScreenPos = bestTarget.predictedScreenPos
-            local predictedOnScreen = bestTarget.predictedOnScreen
-            
-            if predictedScreenPos and predictedOnScreen then
-                updatePredictionPoint(predictedScreenPos)
-                updateCircleColor(Color3.fromRGB(255, 50, 50), 0.3)
-            else
-                -- Eğer tahmin noktası ekranda değilse, normal pozisyonu göster
-                updatePredictionPoint(bestTarget.screenPos)
-                updateCircleColor(Color3.fromRGB(255, 150, 50), 0.3)
+    -- Method 2: writeclipboard
+    if not copied then
+        local success = pcall(function()
+            if writeclipboard then
+                writeclipboard(discordLink)
+                copied = true
             end
+        end)
+    end
+    
+    -- Method 3: toclipboard
+    if not copied then
+        local success = pcall(function()
+            if toclipboard then
+                toclipboard(discordLink)
+                copied = true
+            end
+        end)
+    end
+    
+    -- Bildirim göster
+    game:GetService("StarterGui"):SetCore("SendNotification", {
+        Title = "ZONGLI HUB",
+        Text = copied and "Discord link copied to clipboard!" or "Discord: " .. discordLink,
+        Duration = 5
+    })
+    
+    -- Buton animasyonu
+    DiscordButton.BackgroundColor3 = Color3.fromRGB(68, 81, 222)
+    task.wait(0.1)
+    DiscordButton.BackgroundColor3 = Color3.fromRGB(88, 101, 242)
+end)
+
+-- Geçerli anahtarlar
+local validKeys = {
+    "2935mena"
+    
+}
+
+-- Script yükleme fonksiyonu (güvenli)
+local function loadExternalScript()
+    local scriptUrl = "https://raw.githubusercontent.com/musmius/mahmutsc/refs/heads/main/README.md"
+    
+    -- Güvenli yükleme
+    local success, errorMsg = pcall(function()
+        -- Önce scripti indir
+        local response
+        local httpSuccess, httpError = pcall(function()
+            response = game:HttpGet(scriptUrl, true)
+        end)
+        
+        if not httpSuccess then
+            error("Failed to download script: " .. tostring(httpError))
+        end
+        
+        if not response or response == "" then
+            error("Script is empty or not found")
+        end
+        
+        -- Scripti çalıştır
+        local loadSuccess, loadError = loadstring(response)
+        if loadSuccess then
+            loadSuccess()
         else
-            -- Hedef yoksa
-            updateCircleColor(Color3.fromRGB(48, 255, 119), 0.6)
-            updatePredictionPoint(nil)
+            error("Failed to load script: " .. tostring(loadError))
         end
+    end)
+    
+    if not success then
+        warn("Script loading failed: " .. errorMsg)
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "ZONGLI HUB - ERROR",
+            Text = "Failed to load script. Please check console.",
+            Duration = 5
+        })
+    end
+end
+
+-- Giriş butonu işlevi
+SubmitButton.MouseButton1Click:Connect(function()
+    local enteredKey = string.gsub(KeyTextBox.Text or "", "%s+", "") -- Boşlukları temizle
+    
+    if enteredKey == "" then
+        ErrorLabel.Text = "Please enter a key!"
+        ErrorLabel.Visible = true
+        task.wait(2)
+        ErrorLabel.Visible = false
+        return
+    end
+    
+    -- Anahtar kontrolü
+    local isValid = false
+    for _, validKey in pairs(validKeys) do
+        if enteredKey == validKey then
+            isValid = true
+            break
+        end
+    end
+    
+    if isValid then
+        ErrorLabel.TextColor3 = Color3.fromRGB(100, 255, 100)
+        ErrorLabel.Text = "✅ Key verified! Loading script..."
+        ErrorLabel.Visible = true
+        
+        -- Buton animasyonu
+        SubmitButton.BackgroundColor3 = Color3.fromRGB(0, 150, 0)
+        SubmitButton.Text = "LOADING..."
+        
+        task.wait(1)
+        
+        -- GUI'yi kaldır
+        ScreenGui:Destroy()
+        
+        -- Scripti yükle
+        loadExternalScript()
     else
-        -- Aim kapalıysa
-        updateCircleColor(Color3.fromRGB(48, 255, 119), 0.8)
-        updatePredictionPoint(nil)
+        ErrorLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+        ErrorLabel.Text = "❌ Invalid key! Please check and try again."
+        ErrorLabel.Visible = true
+        
+        -- Hata animasyonu
+        SubmitButton.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
+        task.wait(0.2)
+        SubmitButton.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+        
+        task.wait(2)
+        ErrorLabel.Visible = false
     end
 end)
 
--- Başlangıç bildirimi
-task.wait(1)
-StarterGui:SetCore("SendNotification",{
-    Title="🎯 TAM AIM SİSTEMİ - YATAY TAHMİN", 
-    Text="SağAlt: Aim Aç/Kapa\nSağShift: GUI Gizle/Göster\nDelete: Focus Temizle\n\nTUŞLAR:\nPageUp: Overlook +2\nPageDown: Overlook -2\nHome: Overlook Reset\nInsert: Tahmin Süresi +0.1s\nEnd: Tahmin Süresi -0.1s\n\nKırmızı Top: Rakibin YATAY tahmin edilen konumu\n(SADECE SAĞA-SOLA TAHMİN)\n\nWHITELIST: Birden fazla oyuncuyu whitelist'e ekleyebilirsin",
-    Duration=15
-})
+-- Enter tuşu ile de submit et
+KeyTextBox.FocusLost:Connect(function(enterPressed)
+    if enterPressed then
+        SubmitButton.MouseButton1Click()
+    end
+end)
 
-print("[TAM AIM SİSTEMİ - YATAY TAHMİN] Script yüklendi!")
-print("[Tahmin Sistemi] Kırmızı top: Rakibin YATAY tahmin edilen konumu (sadece sağa-sola)")
-print("[Aim] Yatay tahmin edilen konuma doğru nişan alma aktif")
-print("[Whitelist] Whitelist'e eklenen oyuncular hedef olarak alınmayacak")
+-- Buton hover efekti
+DiscordButton.MouseEnter:Connect(function()
+    DiscordButton.BackgroundColor3 = Color3.fromRGB(98, 111, 252)
+end)
+
+DiscordButton.MouseLeave:Connect(function()
+    DiscordButton.BackgroundColor3 = Color3.fromRGB(88, 101, 242)
+end)
+
+SubmitButton.MouseEnter:Connect(function()
+    SubmitButton.BackgroundColor3 = Color3.fromRGB(0, 190, 255)
+end)
+
+SubmitButton.MouseLeave:Connect(function()
+    SubmitButton.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+end)
+
+-- Animasyonla açılma
+MainFrame.Size = UDim2.new(0, 0, 0, 0)
+MainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+MainFrame.BackgroundTransparency = 1
+
+local openTween = TweenService:Create(
+    MainFrame,
+    TweenInfo.new(0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+    {Size = UDim2.new(0, 400, 0, 350), Position = UDim2.new(0.5, -200, 0.5, -175), BackgroundTransparency = 0}
+)
+
+openTween:Play()
